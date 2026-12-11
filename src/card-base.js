@@ -191,24 +191,43 @@ export class BaseLLMVisionCard extends HTMLElement {
         return `${datePart}, ${timePart}`;
     }
 
-    resolveKeyFrame(hass, keyFrame) {
+    resolveKeyFrame(hass, keyFrame, attempt = 0) {
         if (!keyFrame) return Promise.resolve('');
-        if (/^https?:\/\//i.test(keyFrame)) return Promise.resolve(keyFrame);
+        // Only /media/... paths need a signed URL. Anything else (http(s)
+        // URLs, public /local/... paths from the www folder, data: URIs)
+        // is loaded as-is.
+        if (!keyFrame.startsWith('/media/')) return Promise.resolve(keyFrame);
         const mediaContentID = keyFrame.replace('/media/', 'media-source://media_source/local/');
-        if (this.imageCache.has(mediaContentID)) {
-            return Promise.resolve(this.imageCache.get(mediaContentID));
+        const cached = this.imageCache.get(mediaContentID);
+        // Signed URLs expire after 3 h; refresh them 10 min early so a
+        // long-running wall panel never requests an expired signature.
+        if (cached && cached.expires > Date.now()) {
+            return Promise.resolve(cached.url);
         }
+        const expiresSeconds = 60 * 60 * 3;
         return hass.callWS({
             type: "media_source/resolve_media",
             media_content_id: mediaContentID,
-            expires: 60 * 60 * 3
+            expires: expiresSeconds
         }).then(result => {
             const url = result.url;
-            this.imageCache.set(mediaContentID, url);
+            this.imageCache.set(mediaContentID, {
+                url,
+                expires: Date.now() + (expiresSeconds - 600) * 1000
+            });
             return url;
         }).catch(err => {
+            // Never fall back to the raw /media/... path: it has no auth
+            // signature, so HA rejects it and raises a "Login attempt
+            // failed" notification (seen when the websocket is still
+            // reconnecting after an HA restart). Retry a few times, then
+            // show no image rather than an unauthenticated request.
             console.error("Error resolving media content ID:", err);
-            return keyFrame;
+            if (attempt < 3) {
+                return new Promise(resolve => setTimeout(resolve, 2000 * (attempt + 1)))
+                    .then(() => this.resolveKeyFrame(this.hass || hass, keyFrame, attempt + 1));
+            }
+            return '';
         });
     }
 
